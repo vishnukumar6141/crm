@@ -1,6 +1,10 @@
+require("dotenv").config();
+const dns = require("dns");
+if (!process.env.RENDER) dns.setServers(["8.8.8.8", "1.1.1.1"]);
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
+const mongoose = require("mongoose");
 
 const app = express();
 app.use(cors());
@@ -9,18 +13,20 @@ app.use(express.json());
 const STATUSES = ["New", "Contacted", "Qualified", "Won", "Lost"];
 const FIELDS = ["name", "company", "email", "phone", "status", "notes"];
 
-// Data is kept in memory. Sample contacts are re-created on every start.
-let nextId = 1;
-const seed = (name, company, email, phone, status, notes) => ({
-  _id: String(nextId++), name, company, email, phone, status, notes,
-});
-let contacts = [
-  seed("Priya Sharma", "Zenith Textiles", "priya@zenith.in", "98400 11223", "Qualified", "Wants a demo next week."),
-  seed("Arjun Mehta", "BlueWave Logistics", "arjun@bluewave.com", "98410 55667", "Contacted", "Sent pricing deck."),
-  seed("Kavya Nair", "Greenleaf Foods", "kavya@greenleaf.co", "98420 33445", "New", ""),
-  seed("Rahul Verma", "Orbit Systems", "rahul@orbit.io", "98430 77889", "Won", "Signed annual plan."),
-  seed("Sneha Iyer", "Pixel Studio", "sneha@pixel.studio", "98440 99001", "Lost", "Went with a competitor."),
-];
+const Contact = mongoose.model(
+  "Contact",
+  new mongoose.Schema(
+    {
+      name: { type: String, required: true, trim: true },
+      company: { type: String, default: "", trim: true },
+      email: { type: String, default: "", trim: true },
+      phone: { type: String, default: "", trim: true },
+      status: { type: String, enum: STATUSES, default: "New" },
+      notes: { type: String, default: "", trim: true },
+    },
+    { timestamps: true }
+  )
+);
 
 const pick = (body) => {
   const out = {};
@@ -30,33 +36,68 @@ const pick = (body) => {
   return out;
 };
 
-app.get("/api/contacts", (req, res) => res.json(contacts));
+app.get("/api/contacts", async (req, res) => {
+  res.json(await Contact.find().sort({ createdAt: -1 }));
+});
 
-app.post("/api/contacts", (req, res) => {
+app.post("/api/contacts", async (req, res) => {
   const data = pick(req.body);
   if (!data.name) return res.status(400).json({ error: "Name is required" });
-  if (!STATUSES.includes(data.status)) data.status = "New";
-  const c = { _id: String(nextId++), company: "", email: "", phone: "", notes: "", ...data };
-  contacts.unshift(c);
-  res.json(c);
+  res.json(await Contact.create(data));
 });
 
-app.put("/api/contacts/:id", (req, res) => {
-  const c = contacts.find((x) => x._id === req.params.id);
-  if (!c) return res.status(404).json({ error: "Not found" });
+app.put("/api/contacts/:id", async (req, res) => {
   const data = pick(req.body);
   if (data.name === "") return res.status(400).json({ error: "Name is required" });
-  if (data.status && !STATUSES.includes(data.status)) delete data.status;
-  Object.assign(c, data);
-  res.json(c);
+  const contact = await Contact.findByIdAndUpdate(req.params.id, data, {
+    new: true,
+    runValidators: true,
+  });
+  if (!contact) return res.status(404).json({ error: "Not found" });
+  res.json(contact);
 });
 
-app.delete("/api/contacts/:id", (req, res) => {
-  contacts = contacts.filter((x) => x._id !== req.params.id);
+app.delete("/api/contacts/:id", async (req, res) => {
+  await Contact.findByIdAndDelete(req.params.id);
   res.json({ ok: true });
 });
 
+// Serve the built React app from the same server
 app.use(express.static(path.join(__dirname, "..", "client", "dist")));
 
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log("CRM running on port " + PORT));
+// Error handler (invalid ids, validation errors, anything unexpected)
+app.use((err, req, res, next) => {
+  if (err.name === "CastError") return res.status(404).json({ error: "Not found" });
+  if (err.name === "ValidationError") return res.status(400).json({ error: err.message });
+  console.error(err);
+  res.status(500).json({ error: "Server error" });
+});
+
+// Add a few sample contacts the first time, so the app is not empty
+async function seedIfEmpty() {
+  if ((await Contact.countDocuments()) > 0) return;
+  await Contact.insertMany([
+    { name: "Priya Sharma", company: "Zenith Textiles", email: "priya@zenith.in", phone: "98400 11223", status: "Qualified", notes: "Wants a demo next week." },
+    { name: "Arjun Mehta", company: "BlueWave Logistics", email: "arjun@bluewave.com", phone: "98410 55667", status: "Contacted", notes: "Sent pricing deck." },
+    { name: "Kavya Nair", company: "Greenleaf Foods", email: "kavya@greenleaf.co", phone: "98420 33445", status: "New" },
+    { name: "Rahul Verma", company: "Orbit Systems", email: "rahul@orbit.io", phone: "98430 77889", status: "Won", notes: "Signed annual plan." },
+    { name: "Sneha Iyer", company: "Pixel Studio", email: "sneha@pixel.studio", phone: "98440 99001", status: "Lost", notes: "Went with a competitor." },
+  ]);
+}
+
+async function start() {
+  if (!process.env.MONGO_URI) {
+    console.error("MONGO_URI is missing. Add it to the .env file (or Render environment variables).");
+    process.exit(1);
+  }
+  await mongoose.connect(process.env.MONGO_URI);
+  console.log("MongoDB connected");
+  await seedIfEmpty();
+  const PORT = process.env.PORT || 5000;
+  app.listen(PORT, () => console.log("CRM running on port " + PORT));
+}
+
+start().catch((err) => {
+  console.error("Could not start:", err.message);
+  process.exit(1);
+});
